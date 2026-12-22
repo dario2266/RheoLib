@@ -1,0 +1,37 @@
+\contentsline {section}{\numberline {1}Scope and file map}{2}{section.1}%
+\contentsline {section}{\numberline {2}\texttt {sparseSolverBase}: global numbering and interface data}{2}{section.2}%
+\contentsline {subsection}{\numberline {2.1}Contiguous row ownership}{2}{subsection.2.1}%
+\contentsline {subsection}{\numberline {2.2}Inter-processor interfaces}{3}{subsection.2.2}%
+\contentsline {subsection}{\numberline {2.3}Static bookkeeping}{3}{subsection.2.3}%
+\contentsline {section}{\numberline {3}\texttt {sparseSolver<Type>}: the segregated interface}{3}{section.3}%
+\contentsline {subsection}{\numberline {3.1}Structure}{3}{subsection.3.1}%
+\contentsline {subsection}{\numberline {3.2}OpenFOAM matrix in LDU form}{3}{subsection.3.2}%
+\contentsline {subsection}{\numberline {3.3}Boundary helpers}{4}{subsection.3.3}%
+\contentsline {subsection}{\numberline {3.4}OpenFOAM-compatible residual}{4}{subsection.3.4}%
+\contentsline {section}{\numberline {4}\texttt {coupledSolver}: monolithic block system}{4}{section.4}%
+\contentsline {subsection}{\numberline {4.1}Usage protocol}{4}{subsection.4.1}%
+\contentsline {subsection}{\numberline {4.2}Unknown layout}{4}{subsection.4.2}%
+\contentsline {subsection}{\numberline {4.3}Superposition of inserted equations}{5}{subsection.4.3}%
+\contentsline {subsection}{\numberline {4.4}Mismatch between OpenFOAM and PETSc partitions}{5}{subsection.4.4}%
+\contentsline {section}{\numberline {5}Matrix assembly (\texttt {assemblePetscAb})}{6}{section.5}%
+\contentsline {subsection}{\numberline {5.1}Internal faces}{6}{subsection.5.1}%
+\contentsline {subsection}{\numberline {5.2}Boundary patches}{6}{subsection.5.2}%
+\contentsline {subsection}{\numberline {5.3}Frozen-matrix path (\texttt {assemblePetscb})}{7}{subsection.5.3}%
+\contentsline {section}{\numberline {6}Memory preallocation (\texttt {computeAllocationPetsc})}{7}{section.6}%
+\contentsline {paragraph}{Step 1: single scalar field, per mesh.}{7}{section*.3}%
+\contentsline {paragraph}{Step 2: replicate to all blocks.}{7}{section*.4}%
+\contentsline {paragraph}{Cost.}{7}{section*.5}%
+\contentsline {section}{\numberline {7}Residuals of the coupled system (\texttt {getResiduals})}{7}{section.7}%
+\contentsline {paragraph}{Block means.}{8}{section*.6}%
+\contentsline {paragraph}{Reference product.}{8}{section*.7}%
+\contentsline {paragraph}{Per-block residual.}{8}{section*.8}%
+\contentsline {paragraph}{Detecting a changing matrix.}{8}{section*.9}%
+\contentsline {section}{\numberline {8}Solution phase (\texttt {solvePetsc})}{8}{section.8}%
+\contentsline {subsection}{\numberline {8.1}Krylov solve}{8}{subsection.8.1}%
+\contentsline {subsection}{\numberline {8.2}Reuse of the system and preconditioner}{9}{subsection.8.2}%
+\contentsline {subsection}{\numberline {8.3}Automatic preconditioner update}{9}{subsection.8.3}%
+\contentsline {subsection}{\numberline {8.4}Printed information}{9}{subsection.8.4}%
+\contentsline {section}{\numberline {9}Transfer of the solution}{9}{section.9}%
+\contentsline {section}{\numberline {10}Disabled region-coupling hooks}{10}{section.10}%
+\contentsline {section}{\numberline {11}Observations and limitations}{10}{section.11}%
+\contentsline {section}{\numberline {A}Typical call sequence}{10}{appendix.A}%

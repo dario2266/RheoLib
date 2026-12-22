@@ -1,0 +1,179 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{amsthm}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+
+\title{Finite-Volume Block Matrix Structure and Coupled Implicit Operators}
+\author{}
+\date{}
+
+\begin{document}
+
+\maketitle
+
+\section{Overview of the Coupled Finite-Volume Framework}
+
+The finite-volume matrix block namespace \texttt{Foam::fvmb} provides implicit spatial discretization operators for coupled systems of partial differential equations on unstructured polyhedral meshes. Unlike standard segregated finite-volume matrices in OpenFOAM, which assemble scalar equations for a single unknown field at a time, this framework constructs off-diagonal and cross-component coupling blocks between distinct physical fields (such as velocity, pressure, and symmetric stress tensors).
+
+\section{The \texttt{LMatrix} Sparse Matrix Class}
+
+The template class \texttt{Foam::fvmb::LMatrix<Type>} derives from \texttt{Foam::LduMatrix<Type,Type,Type>} and represents a sparse block-coupling matrix over a finite-volume mesh with $N_{c}$ cells and $N_{f}$ internal faces. Here, \texttt{Type} is either \texttt{vector} (3 components) or \texttt{tensor} (9 components).
+
+\subsection{Matrix Storage Structure}
+
+For a coupling between a row variable $\mathbf{y}$ with $n_{r}$ valid components and a column variable $\mathbf{x}$ with $n_{c}$ valid components, the discrete linear operator $\mathcal{L}$ satisfies
+\begin{equation}
+\left(\mathcal{L}\mathbf{x}\right)_{P} = \mathbf{D}_{P}\mathbf{x}_{P} + \sum_{f \in \mathcal{F}_{\text{own}}(P)} \mathbf{U}_{f}\mathbf{x}_{N} + \sum_{f \in \mathcal{F}_{\text{nei}}(P)} \mathbf{L}_{f}\mathbf{x}_{O} + \sum_{b \in \mathcal{F}_{\text{bnd}}(P)} \left( \mathbf{I}_{b}\mathbf{x}_{P} + \mathbf{B}_{b}\mathbf{x}_{b} \right),
+\end{equation}
+where:
+\begin{itemize}
+    \item $P$ denotes the owner cell index, $O$ denotes the owner cell index of a neighbor face, and $N$ denotes the neighbor cell index of an internal face $f$.
+    \item $\mathbf{D}_{P}$ (\texttt{diag()}) is the cell-centered diagonal coefficient field of size $N_{c}$.
+    \item $\mathbf{U}_{f}$ (\texttt{upper()}) is the upper-triangular coefficient field of size $N_{f}$ coupling owner cell $O$ to neighbor cell $N$.
+    \item $\mathbf{L}_{f}$ (\texttt{lower()}) is the lower-triangular coefficient field of size $N_{f}$ coupling neighbor cell $N$ to owner cell $O$.
+    \item $\mathbf{I}_{b}$ (\texttt{internalCoeffs()}) is the boundary patch field storing implicit contributions from boundary faces $b$ to the diagonal block of owner cell $P$.
+    \item $\mathbf{B}_{b}$ (\texttt{boundaryCoeffs()}) is the boundary patch field storing explicit source contributions (for uncoupled patches) or neighbor-processor off-diagonal contributions (for coupled processor and cyclic patches).
+\end{itemize}
+
+\subsection{Component Mapping List (\texttt{rowColList})}
+
+Because \texttt{LMatrix<Type>} stores a fixed number of scalar entries per cell or face (3 for \texttt{vector} and 9 for \texttt{tensor}), the class maintains a mapping list \texttt{rel\_} (\texttt{rowColList()}). Each entry of \texttt{rel\_} is an integer triplet
+\begin{equation}
+\text{rel}[k] = \left( r_{k},\, c_{k},\, m_{k} \right),
+\end{equation}
+which instructs the global coupled solver to extract component $m_{k}$ from \texttt{diag()}, \texttt{upper()}, \texttt{lower()}, \texttt{internalCoeffs()}, and \texttt{boundaryCoeffs()}, and insert it into local block row $r_{k}$ and local block column $c_{k}$ of the global sparse system. Invalid spatial directions in reduced-dimensional meshes are filtered out using \texttt{mesh.validComponents<...>()}.
+
+Note that the operators in \texttt{div.C}, \texttt{grad.C}, and \texttt{twoSymmGrad.C} assemble surface integrals directly without dividing by cell volume $V_{P}$; volumetric normalization is applied either during global matrix assembly or in post-assembly scaling.
+
+\section{Implicit Finite-Volume Block Operators}
+
+Let $\Omega_{P}$ be a control volume bounded by faces $f$ with outward-pointing face area vectors $\mathbf{S}_{f} = \left(S_{f,x}, S_{f,y}, S_{f,z}\right)^{T}$, and let $w_{f} \in [0,1]$ denote the linear interpolation weight from owner cell $O$ to neighbor cell $N$, such that the interpolated face value is
+\begin{equation}
+\phi_{f} = w_{f}\phi_{O} + \left(1 - w_{f}\right)\phi_{N}.
+\end{equation}
+
+\subsection{Divergence of a Symmetric Tensor (\texttt{fvmb::div})}
+
+Given a constant scalar multiplier $c$ and a symmetric second-order tensor field $\boldsymbol{\tau}$ with six independent components
+\begin{equation}
+\boldsymbol{\tau} = \begin{pmatrix}
+\tau_{xx} & \tau_{xy} & \tau_{xz} \\
+\tau_{xy} & \tau_{yy} & \tau_{yz} \\
+\tau_{xz} & \tau_{yz} & \tau_{zz}
+\end{pmatrix} \equiv \left(\tau_{0}, \tau_{1}, \tau_{2}, \tau_{3}, \tau_{4}, \tau_{5}\right)^{T},
+\end{equation}
+the operator \texttt{fvmb::div(c, tau)} discretizes the integrated divergence
+\begin{equation}
+\int_{\Omega_{P}} c \left(\nabla \cdot \boldsymbol{\tau}\right) \, \mathrm{d}V = \sum_{f \in \partial \Omega_{P}} c \, \mathbf{S}_{f} \cdot \boldsymbol{\tau}_{f}.
+\end{equation}
+
+\subsubsection{Internal Faces}
+For an internal face $f$ with scaled area vector $\widetilde{\mathbf{S}}_{f} = c\,\mathbf{S}_{f}$, the flux $\widetilde{\mathbf{S}}_{f} \cdot \boldsymbol{\tau}_{f}$ yields three vector equations:
+\begin{align}
+\left(\widetilde{\mathbf{S}}_{f} \cdot \boldsymbol{\tau}_{f}\right)_{x} &= \widetilde{S}_{f,x}\tau_{xx} + \widetilde{S}_{f,y}\tau_{xy} + \widetilde{S}_{f,z}\tau_{xz}, \\
+\left(\widetilde{\mathbf{S}}_{f} \cdot \boldsymbol{\tau}_{f}\right)_{y} &= \widetilde{S}_{f,x}\tau_{xy} + \widetilde{S}_{f,y}\tau_{yy} + \widetilde{S}_{f,z}\tau_{yz}, \\
+\left(\widetilde{\mathbf{S}}_{f} \cdot \boldsymbol{\tau}_{f}\right)_{z} &= \widetilde{S}_{f,x}\tau_{xz} + \widetilde{S}_{f,y}\tau_{yz} + \widetilde{S}_{f,z}\tau_{zz}.
+\end{align}
+These nine non-zero entries are stored in \texttt{LMatrix<tensor>} via the mapping list
+\begin{equation}
+\text{VT}_{\text{div}} = \left\{
+(0,0), (0,1), (0,2),
+(1,1), (1,3), (1,4),
+(2,2), (2,4), (2,5)
+\right\},
+\end{equation}
+and the internal face updates are
+\begin{align}
+\mathbf{D}_{O} &\leftarrow \mathbf{D}_{O} + w_{f}\mathbf{M}_{f}, & \mathbf{U}_{f} &= \left(1 - w_{f}\right)\mathbf{M}_{f}, \\
+\mathbf{D}_{N} &\leftarrow \mathbf{D}_{N} - \left(1 - w_{f}\right)\mathbf{M}_{f}, & \mathbf{L}_{f} &= -w_{f}\mathbf{M}_{f},
+\end{align}
+where $\mathbf{M}_{f} = \left(\widetilde{\mathbf{S}}_{f}, \widetilde{\mathbf{S}}_{f}, \widetilde{\mathbf{S}}_{f}\right)^{T}$.
+
+\subsubsection{Boundary and Axisymmetric Wedge Faces}
+For standard boundary patches, the face tensor is decomposed into $\boldsymbol{\tau}_{b} = \mathbf{C}_{\text{int}} \circ \boldsymbol{\tau}_{P} + \mathbf{C}_{\text{bnd}}$, where $\circ$ denotes component-wise multiplication, giving $\mathbf{I}_{b} = \mathbf{M}_{b} \circ \mathbf{C}_{\text{int}}$ and $\mathbf{B}_{b} = -\mathbf{M}_{b} \circ \mathbf{C}_{\text{bnd}}$. For coupled processor patches, $\mathbf{I}_{b} = w_{b}\mathbf{M}_{b}$ and $\mathbf{B}_{b} = -\left(1 - w_{b}\right)\mathbf{M}_{b}$.
+
+For an axisymmetric \texttt{wedge} patch with coordinate transformation tensor $\mathbf{T}$, the face stress tensor is rotated from the cell center according to
+\begin{equation}
+\boldsymbol{\tau}_{b} = \mathbf{T}\boldsymbol{\tau}_{P}\mathbf{T}^{T}.
+\end{equation}
+Contracting with $\widetilde{\mathbf{S}}_{b}$ gives $\widetilde{\mathbf{S}}_{b} \cdot \left(\mathbf{T}\boldsymbol{\tau}_{P}\mathbf{T}^{T}\right) = \left(\mathbf{T}^{T}\widetilde{\mathbf{S}}_{b}\right) \cdot \boldsymbol{\tau}_{P}\mathbf{T}^{T}$. Defining $\mathbf{q}_{b} = \mathbf{T}^{T}\widetilde{\mathbf{S}}_{b}$, the implicit internal contribution matrix is
+\begin{equation}
+\mathbf{I}_{b} = \begin{pmatrix}
+q_{b,x}T_{xx} & q_{b,x}T_{yx} & q_{b,x}T_{zx} \\
+q_{b,y}T_{xy} & q_{b,y}T_{yy} & q_{b,y}T_{zy} \\
+q_{b,z}T_{xz} & q_{b,z}T_{yz} & q_{b,z}T_{zz}
+\end{pmatrix}, \qquad \mathbf{B}_{b} = \mathbf{0}.
+\end{equation}
+
+\subsection{Divergence of a Vector (\texttt{fvmb::div})}
+
+For a constant scalar $c$ and a vector field $\mathbf{u} = \left(u_{x}, u_{y}, u_{z}\right)^{T}$, the scalar-vector overload discretizes
+\begin{equation}
+\int_{\Omega_{P}} c \left(\nabla \cdot \mathbf{u}\right) \, \mathrm{d}V = \sum_{f \in \partial \Omega_{P}} c \, \mathbf{S}_{f} \cdot \mathbf{u}_{f}.
+\end{equation}
+This produces an \texttt{LMatrix<vector>} coupling scalar row $0$ to vector columns $0, 1, 2$ with internal updates $\mathbf{D}_{O} \leftarrow \mathbf{D}_{O} + w_{f}\widetilde{\mathbf{S}}_{f}$, $\mathbf{U}_{f} = \left(1 - w_{f}\right)\widetilde{\mathbf{S}}_{f}$, $\mathbf{D}_{N} \leftarrow \mathbf{D}_{N} - \left(1 - w_{f}\right)\widetilde{\mathbf{S}}_{f}$, and $\mathbf{L}_{f} = -w_{f}\widetilde{\mathbf{S}}_{f}$.
+
+\subsection{Gradient of a Scalar (\texttt{fvmb::grad})}
+
+Given a cell-centered scalar multiplier field $c$ and a scalar field $p$, the operator \texttt{fvmb::grad(c, p)} discretizes
+\begin{equation}
+\int_{\Omega_{P}} c \nabla p \, \mathrm{d}V \approx c_{P} \sum_{f \in \partial \Omega_{P}} \mathbf{S}_{f} p_{f}.
+\end{equation}
+Notice that $c_{P}$ is evaluated at the cell center rather than interpolated to the face, matching the discrete product $c_{P}\left(\nabla p\right)_{P}V_{P}$. For internal faces, this gives
+\begin{align}
+\mathbf{D}_{O} &\leftarrow \mathbf{D}_{O} + w_{f}c_{O}\mathbf{S}_{f}, & \mathbf{U}_{f} &= \left(1 - w_{f}\right)c_{O}\mathbf{S}_{f}, \\
+\mathbf{D}_{N} &\leftarrow \mathbf{D}_{N} - \left(1 - w_{f}\right)c_{N}\mathbf{S}_{f}, & \mathbf{L}_{f} &= -w_{f}c_{N}\mathbf{S}_{f}.
+\end{align}
+The operator returns an \texttt{LMatrix<vector>} mapping vector rows $0, 1, 2$ to scalar column $0$.
+
+\subsection{Twice the Symmetric Gradient of a Vector (\texttt{fvmb::twoSymmGrad})}
+
+Given a scalar field $c$ and a vector field $\mathbf{u} = \left(u_{x}, u_{y}, u_{z}\right)^{T}$, the operator \texttt{fvmb::twoSymmGrad(c, u)} discretizes
+\begin{equation}
+\int_{\Omega_{P}} c \left(\nabla \mathbf{u} + \left(\nabla \mathbf{u}\right)^{T}\right) \mathrm{d}V \approx c_{P} \sum_{f \in \partial \Omega_{P}} \left( \mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f} \right).
+\end{equation}
+
+\subsubsection{Internal Faces}
+Expanding the symmetric outer product $\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}$ yields six tensor equations:
+\begin{align}
+\left(\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}\right)_{xx} &= 2S_{f,x}u_{f,x}, \\
+\left(\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}\right)_{xy} &= S_{f,y}u_{f,x} + S_{f,x}u_{f,y}, \\
+\left(\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}\right)_{xz} &= S_{f,z}u_{f,x} + S_{f,x}u_{f,z}, \\
+\left(\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}\right)_{yy} &= 2S_{f,y}u_{f,y}, \\
+\left(\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}\right)_{yz} &= S_{f,z}u_{f,y} + S_{f,y}u_{f,z}, \\
+\left(\mathbf{S}_{f} \otimes \mathbf{u}_{f} + \mathbf{u}_{f} \otimes \mathbf{S}_{f}\right)_{zz} &= 2S_{f,z}u_{f,z}.
+\end{align}
+These nine non-zero entries are stored in \texttt{LMatrix<tensor>} via the mapping list
+\begin{equation}
+\text{VT}_{\text{grad}} = \left\{
+(0,0), (1,1), (2,2),
+(1,0), (3,1), (4,2),
+(2,0), (4,1), (5,2)
+\right\},
+\end{equation}
+with cell-scaled face tensors
+\begin{equation}
+\mathbf{W}_{P,f} = c_{P}\begin{pmatrix}
+2S_{f,x} & S_{f,y} & S_{f,z} \\
+S_{f,x} & 2S_{f,y} & S_{f,z} \\
+S_{f,x} & S_{f,y} & 2S_{f,z}
+\end{pmatrix},
+\end{equation}
+producing $\mathbf{D}_{O} \leftarrow \mathbf{D}_{O} + w_{f}\mathbf{W}_{O,f}$, $\mathbf{U}_{f} = \left(1 - w_{f}\right)\mathbf{W}_{O,f}$, $\mathbf{D}_{N} \leftarrow \mathbf{D}_{N} - \left(1 - w_{f}\right)\mathbf{W}_{N,f}$, and $\mathbf{L}_{f} = -w_{f}\mathbf{W}_{N,f}$.
+
+\subsubsection{Axisymmetric Wedge Faces}
+On an axisymmetric \texttt{wedge} patch with transformation tensor $\mathbf{T}$, the boundary velocity vector is rotated from the cell center via $\mathbf{u}_{b} = \mathbf{T}\mathbf{u}_{P}$. With $\widetilde{\mathbf{S}}_{b} = c_{P}\mathbf{S}_{b}$, the nine entries stored in $\mathbf{I}_{b}$ corresponding to $\text{VT}_{\text{grad}}$ are
+\begin{equation}
+\mathbf{I}_{b} = \begin{pmatrix}
+2\widetilde{S}_{b,x}T_{xx} & \widetilde{S}_{b,x}T_{yy} + \widetilde{S}_{b,y}T_{xy} & \widetilde{S}_{b,x}T_{zz} + \widetilde{S}_{b,z}T_{xz} \\
+\widetilde{S}_{b,x}T_{yx} + \widetilde{S}_{b,y}T_{xx} & 2\widetilde{S}_{b,y}T_{yy} & \widetilde{S}_{b,y}T_{zz} + \widetilde{S}_{b,z}T_{yz} \\
+\widetilde{S}_{b,x}T_{zx} + \widetilde{S}_{b,z}T_{xx} & \widetilde{S}_{b,y}T_{zy} + \widetilde{S}_{b,z}T_{yy} & 2\widetilde{S}_{b,z}T_{zz}
+\end{pmatrix}, \qquad \mathbf{B}_{b} = \mathbf{0}.
+\end{equation}
+
+\end{document}

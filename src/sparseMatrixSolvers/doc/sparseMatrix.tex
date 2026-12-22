@@ -1,0 +1,625 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\norm}[1]{\left\lVert #1 \right\rVert}
+\newcommand{\Amat}{\mathbf{A}}
+\newcommand{\bvec}{\mathbf{b}}
+\newcommand{\xvec}{\mathbf{x}}
+\newcommand{\rvec}{\mathbf{r}}
+\newcommand{\bigO}{\mathcal{O}}
+
+\theoremstyle{definition}
+\newtheorem{remark}{Remark}
+
+\title{Sparse and Coupled Linear-Solver Interface for OpenFOAM\\
+\large Mathematical and Algorithmic Description of\\
+\code{sparseSolverBase}, \code{sparseSolver<Type>} and \code{coupledSolver}}
+\author{Analysis of the uploaded source files}
+\date{\today}
+
+\sloppy
+\emergencystretch=4em
+\begin{document}
+\maketitle
+\tableofcontents
+
+%--------------------------------------------------------------------
+\section{Scope and file map}
+%--------------------------------------------------------------------
+The uploaded files implement an interface between OpenFOAM finite-volume
+matrices (\code{fvMatrix}, \code{LMatrix}) and external sparse linear algebra
+(PETSc, with hooks for Hypre). Table~\ref{tab:files} lists the files and their role.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{@{}p{5.6cm}p{9.6cm}@{}}
+\toprule
+File & Role \\
+\midrule
+\code{sparseSolverBase.H/.C} & Static (type-independent) data: global row numbering, inter-processor face-cell exchange, PETSc/Hypre instance counters. \\
+\code{sparseSolver.H/.C}, \code{sparseSolvers.C} & Abstract \emph{segregated} solver \code{sparseSolver<Type>}; run-time selection tables; boundary helpers; OpenFOAM-style residual. \\
+\code{coupledSolver.H/.C}, \code{coupledSolverTemplates.C} & Concrete \emph{block-coupled} PETSc solver for several fields (and meshes) in a single monolithic system. \\
+\code{specialBoundaries\{A,B,Alloc\}.H} & Commented-out hooks for \code{regionCoupledAMI} (conjugate heat transfer) patches. Disabled (\code{std::abort()}). \\
+\code{sparseMatrixSolvers.H/.C} & Convenience header that includes the two solver families; the \code{.C} file is empty. \\
+\bottomrule
+\end{tabular}
+\caption{Files and responsibilities.}
+\label{tab:files}
+\end{table}
+
+Class relationships:
+\begin{center}\small
+\begin{tabular}{@{}l@{\;$\longleftarrow$\;}l@{}}
+\code{sparseSolverBase} & \code{sparseSolver<Type>} (abstract, one field, one matrix)\\
+ & \code{coupledSolver} (PETSc, many fields, one big matrix)
+\end{tabular}
+\end{center}
+Both inherit (protected) from \code{sparseSolverBase} to share the numbering data.
+
+\subsection*{Notation}
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Symbol & Meaning \\
+\midrule
+$P$, $p$ & number of MPI ranks, rank index \\
+$n_p$ & number of cells on rank $p$ (\code{mesh.nCells()}) \\
+$N=\sum_p n_p$ & global number of cells of a mesh \\
+$o_p=\sum_{q<p}n_q$ & \code{ilower} of rank $p$ \\
+$F$ & number of fields in a coupled system \\
+$m_f$ & number of valid (solved) components of field $f$ \\
+$B=\sum_f m_f$ & number of scalar \emph{blocks} (equations) \\
+$N_f$ & global cell count of the mesh of field $f$ \\
+$N_{\rm tot}=\sum_f m_f N_f$ & size of the monolithic system \\
+$\Amat,\bvec,\xvec$ & PETSc matrix, right-hand side, solution \\
+$\mathbf 1_\beta$ & indicator vector of block $\beta$ \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+%--------------------------------------------------------------------
+\section{\texttt{sparseSolverBase}: global numbering and interface data}
+%--------------------------------------------------------------------
+\subsection{Contiguous row ownership}
+External packages (PETSc, Hypre) require that the rows owned by a rank are
+numbered contiguously. OpenFOAM's local cell numbering does not give that
+by itself, so \code{setSharedData} defines a rank-ordered global numbering.
+
+Let rank $p$ own $n_p$ cells with local indices $c=0,\dots,n_p-1$. The code
+gathers the counts $n_p$ on the master, forms the inclusive cumulative sums
+$S_p=\sum_{q\le p}n_q$, scatters them, and defines
+\begin{equation}
+\gamma_p(c)=o_p+c,\qquad o_p=S_{p-1}\;(o_0=0),
+\label{eq:gamma}
+\end{equation}
+which is the array \code{mapProcs}. The stored bounds are
+$\code{ilower}=o_p$ and $\code{iupper}=o_p+n_p-1$ (inclusive; in serial the
+code stores $\code{iupper}=n_0$, i.e.\ exclusive, a small inconsistency that is
+harmless because only \code{ilower} is used downstream).
+
+\begin{remark}
+The map $\gamma$ is a permutation $\Pi$ of the cell numbering of the
+reconstructed mesh. The solved system is $\Pi\Amat\Pi^{\!\top}(\Pi\xvec)=\Pi\bvec$.
+A symmetric permutation does not change the solution, only the sparsity
+layout, so no un-permutation is needed as long as every quantity (matrix,
+source, solution) uses the same $\gamma$.
+\end{remark}
+
+\subsection{Inter-processor interfaces}
+A \code{processorFvPatch} $\pi$ of rank $p$ faces a patch $\pi'$ of rank $q$.
+By construction of the decomposition, face $k$ of $\pi$ and face $k$ of $\pi'$
+are the same geometric face. Let $c_k$ be its owner-side cell on rank $p$
+and $c'_k$ the cell on rank $q$. The code builds
+\begin{align}
+\code{fCo}[\pi][k] &= \gamma_p(c_k), &
+\code{fCn}[\pi][k] &= \gamma_q(c'_k),
+\label{eq:fcofcn}
+\end{align}
+and \code{procInfo}$[\pi]=\{p,q,\text{patchID},t\}$, with $t=-1$ for a plain
+processor patch or the ID of the cyclic patch for a \code{processorCyclic} one.
+
+Algorithm (all ranks loop over the same gathered list of triples, so blocking
+sends and receives pair up):
+\begin{enumerate}[nosep]
+\item every rank lists its processor patches $(p,q,\text{patchID},t)$;
+\item the lists are gathered and scattered, then concatenated;
+\item for each triple, rank $q$ sends the global IDs $\gamma_q(c'_k)$ of its
+      face cells on the facing patch to rank $p$; rank $p$ stores
+      $\gamma_p(c_k)$ in \code{fCo} and the received IDs in \code{fCn}.
+      The facing patch is found by name:
+      \verb|procBoundary|$q$\verb|to|$p$ (plus \verb|through<cyclicName>|
+      for processor-cyclic patches, whose name is sent first by $p$).
+\end{enumerate}
+The lists are cleared and rebuilt whenever \code{mesh.topoChanging()} is true.
+
+\subsection{Static bookkeeping}
+\code{counterPetsc\_} and \code{counterHypre\_} count live solver instances.
+The first \code{coupledSolver} calls \code{PetscInitialize} (and
+\code{MPI\_Init} in a serial run); the destructor of the last one calls
+\code{PetscFinalize} (and \code{MPI\_Finalize}). \code{buildSharedDataOnDemand}
+returns the index of the mesh in \code{sharedData}, creating it if needed.
+
+%--------------------------------------------------------------------
+\section{\texttt{sparseSolver<Type>}: the segregated interface}
+%--------------------------------------------------------------------
+\subsection{Structure}
+\code{sparseSolver<Type>} is an abstract template with run-time selection
+(\code{declareRunTimeSelectionTable}). The selector
+\code{New(T,mesh,fvSolution)} reads the keyword \code{solverType} from the
+field's entry in \code{fvSolution/solvers} (default \code{openFoamSolver}) and
+instantiates the registered class. The macro \code{makeSparseSolver(SS)}
+registers a derived class for \code{scalar}, \code{vector}, \code{tensor},
+\code{symmTensor} and \code{sphericalTensor}; \code{sparseSolvers.C} defines
+the five hash tables. Pure virtual members: \code{type()},
+\code{isExternalSolver()}, \code{solve(fvMatrix<Type>\&)}. The other
+\code{solve} overloads (with dictionary, or \code{tmp<fvMatrix>}) forward to
+it (the \code{tmp} versions use \code{const\_cast} and then release the tmp).
+
+\subsection{OpenFOAM matrix in LDU form}
+For one scalar component an \code{fvMatrix} stores diagonal $d_i$, upper
+coefficients $u_f$ and lower coefficients $\ell_f$ for each internal face $f$
+with owner $o(f)$ and neighbour $n(f)$, together with per-patch
+\code{internalCoeffs} $ic$ and \code{boundaryCoeffs} $bc$. The matrix-vector
+product that OpenFOAM's \code{Amul} computes is
+\begin{equation}
+(\Amat\psi)_i = (d_i+\textstyle\sum_{\pi\ni i} ic_{\pi,i})\,\psi_i
+ +\!\!\sum_{f:\,o(f)=i}\!\! u_f\psi_{n(f)}
+ +\!\!\sum_{f:\,n(f)=i}\!\! \ell_f\psi_{o(f)}
+ -\!\!\sum_{\pi\,\text{coupled}}\! bc_{\pi,i}\,\psi_{\mathrm{nbr}(\pi,i)} ,
+\label{eq:ldu}
+\end{equation}
+where the last sum runs over coupled (cyclic/processor) interfaces. For a
+symmetric matrix $\ell_f=u_f$ and only \code{upper()} is stored. The system is
+$\Amat\psi=s$.
+
+\subsection{Boundary helpers}
+\begin{itemize}[nosep]
+\item \code{addBoundaryDiag}: $d_i\leftarrow d_i+\sum_{\pi}ic_{\pi,i}$
+      (component $\texttt{cmpt}$ of \code{internalCoeffs}).
+\item \code{addBoundarySource}: for a non-coupled patch,
+      $s_i\leftarrow s_i+bc_{\pi,i}$; for a coupled patch (if
+      \code{couples=true}) the coupling is treated \emph{explicitly},
+      $s_i\leftarrow s_i+bc_{\pi,i}\,\psi_{\mathrm{nbr}}$, computed with
+      \code{cmptMultiply} and \code{patchNeighbourField()}. This is the
+      classical segregated treatment; the coupled solver below replaces it by an implicit one.
+\end{itemize}
+
+\subsection{OpenFOAM-compatible residual}
+\code{getFoamResiduals} reproduces the normalised residual used by OpenFOAM's
+native solvers so that external and native solvers report comparable numbers.
+With $\bar\psi$ the global mean (\code{gAverage}), $\mathbf 1$ the ones vector
+and $\rvec=s-\Amat\psi$,
+\begin{equation}
+\mathcal R(\psi)=\frac{\norm{s-\Amat\psi}_1}
+{\norm{\Amat\psi-\bar\psi\,\Amat\mathbf 1}_1+\norm{s-\bar\psi\,\Amat\mathbf 1}_1+10^{-20}},
+\label{eq:foamres}
+\end{equation}
+where $\Amat\mathbf 1$ is \code{sumA} (row sums including interface
+coefficients) and all norms are global (\code{gSum}, \code{gSumMag}). The
+diagonal is temporarily completed with the boundary coefficients for the
+product and restored afterwards. The denominator is a scale factor that
+makes $\mathcal R$ dimensionless; for $\psi=0$ it equals $1$ because the
+numerator and the second denominator term are both $\norm{s}_1$ and the first
+term vanishes.
+The routine also calls the hook \code{checkMatrixSum} (empty in the base
+class) during the first \code{nEvalInit} time steps, to let derived classes
+detect time-varying matrices.
+
+%--------------------------------------------------------------------
+\section{\texttt{coupledSolver}: monolithic block system}
+%--------------------------------------------------------------------
+\subsection{Usage protocol}
+\begin{enumerate}[nosep]
+\item Construct with (solver name, mesh name, \code{Time}, dictionary
+      \code{coupledSolvers.<name>}). Options: \code{saveSystem},
+      \code{updatePrecondFrequency}, \code{updateMatrixCoeffs},
+      \code{robustSumCheck}. PETSc options are read from
+      \code{system/petscDict} and prefixed with \code{<name>\_} (or
+      \code{<mesh>.<name>\_} with several regions).
+\item \code{insertMesh}: registers the mesh, obtains its \code{sharedData}
+      index, and runs \code{checkLimitations}. Rotational cyclic/cyclicAMI
+      patches and unknown coupled patch types are rejected with a
+      \code{FatalError}; presence of cyclicAMI sets \code{isThereCyclicAMI\_}.
+\item \code{insertField} for every field; no fields after the first equation.
+\item \code{insertEquation(row,col,matrix)} for each block of the system;
+      \code{matrix} may be an \code{fvMatrix}, an \code{LMatrix}, or a
+      \code{tmp} of either.
+\item \code{solve()}: assemble, call PETSc, copy the solution back to the fields.
+\end{enumerate}
+
+\subsection{Unknown layout}
+Field $f$ has $m_f$ solvable components (a 2-D vector has $m_f=2$ because the
+empty direction has \code{validComponents}$=-1$). Fields are stacked in
+insertion order and each component is a block of length $N_f$. Define the
+field offset
+\begin{equation}
+O_f=\sum_{g<f}m_g N_g \qquad(\code{varInfo[f].firstElem}),
+\end{equation}
+so component $i$ of field $f$ starts at $O_f+iN_f$. A cell with local index
+$c$ on rank $p$ of that field therefore has the global row
+\begin{equation}
+R(f,i,p,c)=O_f+iN_f+\underbrace{o_p+c}_{\gamma_p(c)}
+\label{eq:rowindex}
+\end{equation}
+(in code: \code{row = ilower + cell + rowBias}, with
+\code{rowBias = firstElem + i*sizeRow}). The system is
+\begin{equation}
+\Amat\xvec=\bvec,\qquad
+\Amat=\begin{bmatrix}A_{11}&\cdots&A_{1B}\\ \vdots&\ddots&\vdots\\ A_{B1}&\cdots&A_{BB}\end{bmatrix},\quad
+\xvec=\begin{bmatrix}x_1\\ \vdots\\ x_B\end{bmatrix},
+\label{eq:block}
+\end{equation}
+with $A_{\beta\delta}\in\R^{N_\beta\times N_\delta}$, $N_{\rm tot}=\sum_\beta N_\beta$.
+The ordering is \emph{block-major} (all rows of block 1, then block 2, \dots),
+and \emph{rank-ordered inside each block}.
+
+\subsection{Superposition of inserted equations}
+Each \code{insertEquation} call $e$ carries a scalar matrix $M_e$ (one
+component of an \code{fvMatrix} or \code{LMatrix}) and a source $s_e$, and is
+placed at block row $\rho_e$ and block column $\delta_e$. Since PETSc is
+always called with \code{ADD\_VALUES},
+\begin{equation}
+\Amat=\sum_e E_{\rho_e}\,M_e\,E_{\delta_e}^{\!\top},\qquad
+\bvec=\sum_e E_{\rho_e}\,s_e ,
+\label{eq:superpos}
+\end{equation}
+where $E_\beta\in\R^{N_{\rm tot}\times N_\beta}$ embeds block $\beta$. Hence
+several operators (time derivative, convection, diffusion, coupling terms)
+can be inserted into the same block and are summed, which is why
+\code{resetA()}/\code{resetb()} must zero the objects before each new
+assembly. (Corollary: the source $s_e$ is added every time an equation is
+inserted, also when it is used as an off-diagonal block.)
+
+\begin{itemize}[nosep]
+\item For an \code{fvMatrix<Type>}, component $i$ is placed on the diagonal
+      block pair $(O_{\rm row}+iN_{\rm row},\,O_{\rm col}+iN_{\rm col})$. The
+      code comments that this is only correct if row and column fields
+      coincide or are scalars.
+\item For an \code{LMatrix<Type>}, the list \code{rowColList()} supplies
+      triples $(\rho,\kappa,\text{cmpt})$ and the matrix component
+      \code{cmpt} is inserted at block row $O_{\rm row}+\rho N_{\rm row}$ and
+      block column $O_{\rm col}+\kappa N_{\rm col}$, so arbitrary
+      component-to-component coupling is possible.
+\end{itemize}
+
+\subsection{Mismatch between OpenFOAM and PETSc partitions}
+PETSc is given $n_{\rm loc}=\lfloor N_{\rm tot}/P\rfloor$ rows per rank, the
+remainder going to the last rank:
+\[
+\mathcal O^{\rm PETSc}_p=[\,p\,n_{\rm loc},\,(p+1)n_{\rm loc}\,)\quad(p<P-1).
+\]
+The rows \emph{generated} by rank $p$ are instead
+$\bigcup_\beta[O_\beta+o_p,\,O_\beta+o_p+n_p)$: one chunk per block. These
+sets differ in general, so many entries are produced by a rank that does not
+own them. \code{MatSetValues}/\code{VecSetValues} stash such entries and
+\code{MatAssembly}/\code{VecAssembly} communicate them. The same mismatch
+forces the \code{VecScatter} in the solution transfer (Section~\ref{sec:transfer}).
+It is correct but costs $\bigO(\mathrm{nnz})$ communication per assembly; a
+rank-major numbering $R=B\,o_p+\beta n_p+c$ would make the two partitions
+coincide (this is a possible improvement, not what the code does).
+
+%--------------------------------------------------------------------
+\section{Matrix assembly (\texttt{assemblePetscAb})}
+%--------------------------------------------------------------------
+\subsection{Internal faces}
+For internal face $f$ with $L_f=\code{lowerAddr}[f]$ (owner) and
+$U_f=\code{upperAddr}[f]$ (neighbour), and for the block pair with biases
+$(\code{rowBias},\code{colBias})$:
+\begin{align}
+\Amat[\,o_p+U_f+\code{rowBias},\; o_p+L_f+\code{colBias}\,] &\mathrel{+}= \ell_f,\\
+\Amat[\,o_p+L_f+\code{rowBias},\; o_p+U_f+\code{colBias}\,] &\mathrel{+}= u_f.
+\end{align}
+This matches \eqref{eq:ldu}: row $n(f)$ holds the lower coefficient in column
+$o(f)$ and row $o(f)$ holds the upper coefficient in column $n(f)$. For a
+symmetric matrix $\ell_f=u_f$ is used in both places. The diagonal and source are
+\begin{equation}
+\Amat_{ii}\mathrel{+}=d_i,\qquad \bvec_i\mathrel{+}=s_i .
+\end{equation}
+Per component $i$ this inserts $2n_{\rm faces}+n_p$ matrix entries.
+
+\subsection{Boundary patches}
+Let $ic_{\pi,k}$ and $bc_{\pi,k}$ be the internal and boundary coefficients of
+face $k$ of patch $\pi$, with face cell $c_k$.
+\begin{description}[leftmargin=1.2cm,style=nextline]
+\item[Non-coupled]
+ $\Amat_{c_kc_k}\mathrel{+}=ic_{\pi,k}$, $\;\bvec_{c_k}\mathrel{+}=bc_{\pi,k}$.
+ (Dirichlet, Neumann, mixed, \dots\ all reduce to this pair; \code{empty}
+ patches have zero faces.)
+\item[Processor / processorCyclic]
+ Diagonal: $\Amat_{c_kc_k}\mathrel{+}=ic_{\pi,k}$. Off-diagonal, using the
+ exchanged IDs \eqref{eq:fcofcn}:
+ \[
+ \Amat[\code{fCo}[\pi][k]+\code{rowBias},\;\code{fCn}[\pi][k]+\code{colBias}]
+ \mathrel{+}= -\,bc_{\pi,k}.
+ \]
+ The minus sign matches the interface term in \eqref{eq:ldu}. No \code{ilower}
+ is added because \code{fCo}/\code{fCn} are already global.
+\item[Cyclic]
+ Both cells are on the same rank (cyclic patches are not split), so only
+ \code{ilower} is needed: $\Amat_{c_kc_k}\mathrel{+}=ic_{\pi,k}$ and
+ $\Amat[o_p+c_k,\;o_p+c^{\rm nbr}_k]\mathrel{+}=-bc_{\pi,k}$ with
+ $c^{\rm nbr}_k$ taken from the neighbour patch.
+\item[cyclicAMI]
+ Arbitrary Mesh Interface: the value in a face of the owner (source) patch
+ is the weighted combination of target-patch face values,
+ $\psi_{\rm nbr,k}=\sum_{j\in\mathcal S(k)}w_{kj}\psi_{c(j)}$, with stencil
+ $\mathcal S(k)$ (\code{srcAddress}) and weights $w_{kj}$ (\code{srcWeights});
+ the neighbour side uses \code{tgtAddress}/\code{tgtWeights}. The implicit
+ contribution is
+ \begin{equation}
+ \Amat_{c_kc_k}\mathrel{+}=ic_{\pi,k},\qquad
+ \Amat_{c_k,\,\gamma(c(j))}\mathrel{+}=-\,bc_{\pi,k}\,w_{kj}\quad(j\in\mathcal S(k)).
+ \label{eq:ami}
+ \end{equation}
+ If \code{applyLowWeightCorrection()} is on and the weight sum
+ $\sum_j w_{kj}$ is below \code{lowWeightCorrection()}, the face is
+ treated by an implicit zero-gradient condition, $\psi_{\rm nbr}=\psi_{c_k}$:
+ $\Amat_{c_kc_k}\mathrel{+}=-bc_{\pi,k}$ and no off-diagonal is added.
+ In parallel, when the two halves of an AMI live on different ranks
+ (\code{singlePatchProc()==-1}), the neighbour cell IDs
+ $o_q+c(j)$ are moved to the owning rank with the AMI map
+ (\code{tgtMap().distribute} or \code{srcMap().distribute}) before use.
+\item[Anything else] \code{FatalError} (``cannot support patches of type\dots'').
+\end{description}
+
+\begin{remark}[Row-sum consistency]
+For a diffusion term $ic_{\pi,k}=bc_{\pi,k}$. In \eqref{eq:ami} the row-sum
+contribution of a face is $ic-bc\sum_jw_{kj}=ic\,(1-\sum_jw_{kj})$, which
+vanishes for conservative weights and for the zero-gradient fallback
+($ic-bc=0$). The matrix therefore keeps zero row sums for constant fields,
+which is the property exploited by the residual normalisation
+(Section~\ref{sec:resid}).
+\end{remark}
+
+\subsection{Frozen-matrix path (\texttt{assemblePetscb})}
+When \code{saveSystem} is on, \code{updateMatrixCoeffs} is off and the initial
+phase is over ($\code{initTimeFlag}=\text{false}$), only
+\begin{equation}
+\bvec \mathrel{+}= s+\textstyle\sum_{\pi\ \text{non-coupled}} bc_\pi
+\end{equation}
+is re-assembled. Coupled patches contribute nothing to $\bvec$, because their
+effect is entirely in $\Amat$. The sequence of solves is then
+$\Amat\,\xvec^{n}=\bvec^{n}$ with fixed $\Amat$.
+
+%--------------------------------------------------------------------
+\section{Memory preallocation (\texttt{computeAllocationPetsc})}
+%--------------------------------------------------------------------
+Without preallocation, PETSc's \code{MatSetValues} triggers repeated
+reallocation (very slow). The code estimates the number of non-zeros per row:
+
+\paragraph{Step 1: single scalar field, per mesh.}
+For cell $i$,
+\begin{equation}
+a_i = 1+\underbrace{\deg(i)}_{\text{internal faces}}+\underbrace{\kappa_i}_{\text{coupled boundary entries}},
+\end{equation}
+where $\deg(i)$ is counted from \code{owner()}/\code{neighbour()}, and
+$\kappa_i$ counts: one per face of a cyclic patch (in-process), one per
+processor-patch face (off-process), and for cyclicAMI the stencil size
+$|\mathcal S(k)|$ (off-process when \code{singlePatchProc()==-1}, in-process
+for the zero-gradient fallback or when both halves share a rank).
+In parallel the per-rank vectors are gathered into a global list of length $N$
+by concatenation, which gives the same ordering as $\gamma$.
+
+\paragraph{Step 2: replicate to all blocks.}
+The code multiplies by $B$, as if every block coupled to every other block
+(``oversized'' by its own comment):
+\begin{equation}
+\mathrm{nnz}^{\max}\bigl(R(f,i,\cdot,c)\bigr)=B\,a_c .
+\end{equation}
+The lists of the meshes of successive blocks are concatenated in block order,
+matching \eqref{eq:rowindex}. In parallel, each rank takes the entries of its
+own PETSc rows $p\,n_{\rm loc}+r$ ($r<n_{\rm loc}$) and sets
+\[
+d_r=\min(n_{\rm loc},\,Ba),\qquad
+o_r=\min(N_{\rm tot}-n_{\rm loc},\,Ba)
+\]
+for the diagonal and off-diagonal parts of the MPIAIJ matrix. The sum
+$d_r+o_r$ can therefore be nearly $2Ba$, instead of $Ba$, so the memory
+reserved is above the true need; the actual number of stored non-zeros is
+$\sum_e \mathrm{nnz}(M_e)$, usually much smaller than $B\sum_ia_i$ per block
+row when only a few blocks interact.
+
+\paragraph{Cost.} The estimate is built once for a static mesh and again when the
+topology changes, or when the mesh moves and a cyclicAMI exists (AMI weights change).
+
+%--------------------------------------------------------------------
+\section{Residuals of the coupled system (\texttt{getResiduals})}
+\label{sec:resid}
+%--------------------------------------------------------------------
+For a monolithic system a single norm would be dominated by the best-scaled
+equation, so residuals are computed per block row $\beta$ using the OpenFOAM
+definition \eqref{eq:foamres} applied to the row slice
+$\mathbf 1_\beta\circ(\cdot)$ ($\circ$ is the pointwise product, implemented
+with \code{VecPointwiseMult} and a filter vector \code{xpart}).
+
+\paragraph{Block means.}
+\begin{equation}
+\bar x_\beta=\frac{1}{N_\beta}\,\mathbf 1_\beta^{\!\top}\xvec,\qquad
+\bar{\xvec}=\sum_\beta\bar x_\beta\,\mathbf 1_\beta .
+\end{equation}
+
+\paragraph{Reference product.}
+The code does \emph{not} compute $\Amat\bar{\xvec}$. It forms the pointwise product
+\begin{equation}
+\mathbf w=\mathrm{rowsum}(\Amat)\circ\bar{\xvec},\qquad
+w_i=\Bigl(\sum_j A_{ij}\Bigr)\bar x_{\beta(i)},
+\end{equation}
+where $\beta(i)$ is the block of row $i$ (\code{MatGetRowSum}). This equals
+$(\Amat\bar{\xvec})_i=\sum_jA_{ij}\bar x_{\beta(j)}$ only if the column
+blocks of row $i$ share the same mean; otherwise it is an approximation
+(the header comment says the formula ``needs improved'').
+
+\paragraph{Per-block residual.} With $\rvec=\bvec-\Amat\xvec$,
+\begin{equation}
+\mathcal R_\beta=\frac{\norm{\mathbf 1_\beta\circ\rvec}_1}
+{\norm{\mathbf 1_\beta\circ(\bvec-\mathbf w)}_1+\norm{\mathbf 1_\beta\circ(\mathbf w-\Amat\xvec)}_1+10^{-20}},
+\end{equation}
+and $\mathcal R_\beta:=1$ if numerator and both denominator terms are below
+$10^{-30}$. As in \eqref{eq:foamres}, $\xvec=0$ gives $\mathcal R_\beta=1$;
+this is why the printed ``initial residual'' equals 1 after a topology
+change, when \code{x} is recreated at zero. The cost is $\bigO(B)$ passes over
+vectors of length $N_{\rm tot}$ (plus a vector assembly per block).
+
+\paragraph{Detecting a changing matrix.}
+If \code{saveSystem} is on and \code{updateMatrixCoeffs} is off, the code must
+verify that $\Amat$ really is constant, otherwise the stored preconditioner
+and matrix would be silently wrong. Two checks run once (the first time after
+the \code{nEvalInit\_}$=3$ initial steps):
+\begin{itemize}[nosep]
+\item \emph{Weak check:} $\bigl|\,\norm{\Amat\mathbf 1}_1^{(n)}-\norm{\Amat\mathbf 1}_1^{(0)}\bigr|>10^{-20}$ $\Rightarrow$ error.
+      Cheap, but changes that preserve the row-sum $1$-norm go unnoticed.
+\item \emph{Robust check} (\code{robustSumCheck}, default on): a copy $A_0$ is stored; later
+      $\Delta=A_0-\Amat$ (\code{MatAXPY}), $m_i=\max_j|\Delta_{ij}|$
+      (\code{MatGetRowMaxAbs}) and the error is raised if $\norm{m}_1>10^{-20}$.
+\end{itemize}
+Both reductions are global.
+
+%--------------------------------------------------------------------
+\section{Solution phase (\texttt{solvePetsc})}
+%--------------------------------------------------------------------
+\subsection{Krylov solve}
+PETSc solves $\Amat\xvec=\bvec$ with a Krylov method $\mathcal K$ and
+preconditioner $M$ selected through the prefixed options in \code{petscDict}
+(\code{KSPSetFromOptions}). For a Krylov method the number of iterations is
+governed by the spectrum of $M^{-1}\Amat$; e.g.\ for symmetric positive
+definite systems and CG,
+\[
+\norm{e_k}_{\Amat}\le 2\Bigl(\tfrac{\sqrt{\kappa}-1}{\sqrt{\kappa}+1}\Bigr)^{k}\norm{e_0}_{\Amat},
+\quad \kappa=\kappa(M^{-1}\Amat).
+\]
+Block-coupled CFD systems are generally non-symmetric (and often saddle-point
+type), so one normally selects GMRES/BiCGStab, but this is a user choice.
+Unless the options file enables a non-zero initial guess, PETSc starts from
+zero, so the code's ``initial residual'' (evaluated at the previous solution
+stored in $\xvec$) is not necessarily the one the Krylov method starts from.
+
+\subsection{Reuse of the system and preconditioner}
+\begin{center}
+\small
+\begin{tabular}{@{}p{2.9cm}p{3.6cm}p{8.4cm}@{}}
+\toprule
+\code{saveSystem} & \code{updateMatrixCoeffs} & Behaviour \\
+\midrule
+false & -- & $\Amat,\bvec$, KSP created and destroyed at every call. \\
+true & false & $\Amat$ built during the first \code{nEvalInit\_} steps and then frozen; only $\bvec$ is re-assembled; $M$ rebuilt every \code{updatePrecondFrequency} calls. \\
+true & true & $\Amat$ re-assembled at every call; $M$ is \emph{reused} between rebuilds (\code{KSPSetReusePreconditioner}). \\
+\bottomrule
+\end{tabular}
+\end{center}
+Reusing $M_{k_0}=M(\Amat_{k_0})$ while solving $\Amat_k\xvec=\bvec_k$ makes
+$M_{k_0}^{-1}\Amat_k$ drift from the identity as $k-k_0$ grows, so the
+iteration count rises. For \code{KSPPREONLY} with a direct factorisation,
+$\xvec=M^{-1}\bvec$ is exact only if $M=\Amat$, so the code forbids freezing it
+when $\Amat$ changes (error unless \code{updatePrecondFrequency}$=1$).
+
+\subsection{Automatic preconditioner update}
+If \code{saveSystem} and \code{updateMatrixCoeffs} are on and
+\code{updatePrecondFrequency}$<1$, the frequency is chosen from wall-clock
+times (averaged over ranks so that all ranks rebuild simultaneously). Let
+$t_1$ be the time of the solve in which $M$ was rebuilt, $t_2$ the next
+solve (fresh $M$ reused once), and $t_n$ the current one. The code sets
+\begin{equation}
+f=\min\!\Bigl(10^5,\max\bigl(1,\,\tfrac{t_1}{t_n}\cdot\tfrac{1}{|1-t_2/t_n+10^{-6}|}\bigr)\bigr)\Bigr)
+\approx\frac{t_1}{t_n-t_2},
+\end{equation}
+and rebuilds when the counter $n$ exceeds $f$, i.e.\ when
+\begin{equation}
+n\,(t_n-t_2)\;\gtrsim\;t_1 .
+\end{equation}
+Interpretation as an amortisation rule: let the solve time grow linearly after
+a rebuild, $t(k)=t_2+g\,k$, and let the rebuild cost be $C$. The mean cost per
+step over a cycle of length $T$ is
+\[
+\frac{C}{T}+t_2+\frac{g\,(T+1)}{2},
+\]
+minimised at $T^\ast=\sqrt{2C/g}$. The code's rule $g\,n^2=t_1$ gives
+$n=\sqrt{t_1/g}$: the same scaling with $t_1$ playing the role of $C$ (it
+includes the solve itself), up to a factor $\sqrt2$.
+
+\subsection{Printed information}
+After \code{KSPSolve} the code prints, per block, the Krylov type,
+preconditioner type, initial and final $\mathcal R_\beta$ and the iteration
+count of the (single) KSP, which is shared by all blocks.
+
+%--------------------------------------------------------------------
+\section{Transfer of the solution}
+\label{sec:transfer}
+%--------------------------------------------------------------------
+\code{getSolution<Type>} loops over all fields of the given type, and for
+each solvable component $i$ extracts the slice of $\xvec$ at rows
+$O_f+iN_f+o_p+c$, $c=0,\dots,n_p-1$, and calls
+\code{primitiveFieldRef().replace(i,\,values)}; afterwards
+\code{correctBoundaryConditions()} refreshes the boundary values.
+In serial, \code{VecGetValues} suffices. In parallel the needed entries are
+generally owned by other ranks (Section~4.4), so a sequential vector
+\code{xloc} of length $n_p$ is created and a \code{VecScatter} defined by two
+index sets (``from'': global rows, ``to'': $0,\dots,n_p-1$) gathers the
+values. The scatter object is created and destroyed on every call, which is
+convenient but not free.
+
+%--------------------------------------------------------------------
+\section{Disabled region-coupling hooks}
+%--------------------------------------------------------------------
+The three \code{specialBoundaries*.H} files are included inside the loops in
+the assembly (\code{A}), source-only assembly (\code{B}) and preallocation
+(\code{Alloc}). They sketch a \code{regionCoupledAMI} patch with a temperature
+coupling \code{coupledTFvPatchScalarField}, using the same weighted AMI
+stencil as \eqref{eq:ami} but with the column block taken from the
+neighbouring \emph{region's} temperature field (\code{findField(nbrFieldName,
+nbrMeshName)}) and its \code{firstElem}. Everything is commented out and
+begins with \code{std::abort()}, so the feature is inactive.
+
+%--------------------------------------------------------------------
+\section{Observations and limitations}
+%--------------------------------------------------------------------
+\begin{enumerate}
+\item \textbf{Residual reference vector.} $\mathbf w=\mathrm{rowsum}(\Amat)\circ\bar{\xvec}$ replaces
+      $\Amat\bar{\xvec}$; differences arise when strongly coupled blocks have different mean values
+      (e.g.\ pressure vs.\ velocity).
+\item \textbf{Row/column field type.} For \code{fvMatrix} insertion, component $i$ of the row field
+      is tied to component $i$ of the column field.
+\item \textbf{Oversized preallocation.} Every block is assumed to couple to every other, and both diagonal
+      and off-diagonal parts get the full estimate in parallel.
+\item \textbf{Partition mismatch.} PETSc ownership (equal chunks) differs from the
+      rank-ordered, block-major generation, so stashing and scatters add communication.
+\item \textbf{Initial guess.} The reported initial residual uses the stored $\xvec$, while PETSc
+      starts from zero unless told otherwise.
+\item \textbf{Unsupported features.} Rotational cyclic and cyclicAMI patches, other coupled patch types,
+      \code{regionCoupled} patches, and saved systems with topology change (or with moving meshes
+      plus cyclicAMI) all stop with an error.
+\item \textbf{Name-based neighbour lookup.} \code{setSharedData} finds the facing processor patch via
+      the naming pattern \verb|procBoundaryNtoM|; this ties it to the OpenFOAM version's naming.
+\item \textbf{Hypre.} Only a counter exists in these files; no Hypre solver is included.
+\end{enumerate}
+
+%--------------------------------------------------------------------
+\appendix
+\section{Typical call sequence}
+%--------------------------------------------------------------------
+\begin{enumerate}[nosep]
+\item \code{coupledSolver cs("name", mesh.name(), runTime, fvSolution);}
+\item \code{cs.insertMesh(mesh);}
+\item \code{cs.insertField(U); cs.insertField(p); cs.insertField(T);}
+\item inside the time or outer loop (problem-dependent):
+      \begin{itemize}[nosep]
+      \item \code{cs.insertEquation("U","U",UEqn);}
+      \item \code{cs.insertEquation("U","p",gradPCoupling);}
+      \item \code{cs.insertEquation("p","U",divCoupling);}
+      \item \code{cs.insertEquation("T","T",TEqn);}
+      \end{itemize}
+\item \code{cs.solve();} $\Rightarrow$ assemble $\Amat,\bvec$ $\to$ \code{KSPSolve} $\to$ fields updated.
+\end{enumerate}
+
+\end{document}
